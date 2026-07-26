@@ -6,7 +6,7 @@ Deploys [Apache Kafka](https://kafka.apache.org/) in KRaft mode (no ZooKeeper) o
 
 - Creates a `kafka` namespace on the Kind cluster
 - Runs a single Kafka 4.3.1 broker in combined broker+controller mode (`apache/kafka:4.3.1`)
-- Exposes client port `9092` in-cluster and `9094` for local port-forward
+- Exposes client port `9092` in-cluster and `9094` for the host listener (`localhost:8082` via port-forward)
 
 ## Prerequisites
 
@@ -49,8 +49,8 @@ Expected consumer output includes `hello`.
 Connect from your machine:
 
 ```bash
-kubectl port-forward -n kafka svc/kafka 9094:9094
-# bootstrap servers: localhost:9094
+kubectl port-forward -n kafka svc/kafka 8082:9094
+# bootstrap servers: localhost:8082
 ```
 
 ## Cleanup

@@ -9,8 +9,8 @@ output "bootstrap_servers" {
 }
 
 output "bootstrap_servers_local" {
-  description = "Kafka bootstrap servers (via port-forward to localhost:9094)"
-  value       = "localhost:9094"
+  description = "Kafka bootstrap servers (via port-forward to localhost:8082)"
+  value       = "localhost:8082"
 }
 
 output "verify" {
@@ -23,6 +23,6 @@ output "verify" {
     kubectl exec -n kafka deploy/kafka -- /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic test --partitions 1 --replication-factor 1
     kubectl exec -n kafka deploy/kafka -- bash -c 'echo hello | /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic test'
     kubectl exec -n kafka deploy/kafka -- /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic test --from-beginning --max-messages 1 --timeout-ms 10000
-    kubectl port-forward -n kafka svc/kafka 9094:9094
+    kubectl port-forward -n kafka svc/kafka 8082:9094
   EOT
 }

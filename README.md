@@ -59,7 +59,7 @@ kubectl port-forward -n kafka svc/kafka 9094:9094
 tofu destroy   # removes Kafka from the cluster
 ```
 
-The Kind cluster is managed separately in [opentofu-kind](../opentofu-kind).
+The Kind cluster is managed separately in [opentofu-kind](https://github.com/danielnuriyev/opentofu-kind).
 
 ## Files
 

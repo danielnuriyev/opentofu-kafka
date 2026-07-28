@@ -3,15 +3,95 @@ kind: Namespace
 metadata:
   name: kafka
 ---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: minio-credentials
+  namespace: kafka
+type: Opaque
+stringData:
+  accesskey: admin
+  secretkey: password
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka-log4j
+  namespace: kafka
+data:
+  log4j2.yaml: |
+    Configuration:
+      Properties:
+        Property:
+          - name: kafka.logs.dir
+            value: /var/log/kafka
+          - name: logPattern
+            value: "[%d] %p %m (%c)%n"
+      Appenders:
+        RollingFile:
+          name: KafkaAppender
+          fileName: "${sys:kafka.logs.dir}/server.log"
+          filePattern: "${sys:kafka.logs.dir}/server.log.%d{yyyy-MM-dd-HH}"
+          PatternLayout:
+            pattern: "${logPattern}"
+          Policies:
+            TimeBasedTriggeringPolicy:
+              modulate: true
+              interval: 1
+      Loggers:
+        Root:
+          level: INFO
+          AppenderRef:
+            - ref: KafkaAppender
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka-jmx-exporter
+  namespace: kafka
+  labels:
+    app: kafka
+data:
+  config.yaml: |
+    hostPort: 127.0.0.1:9999
+    startDelaySeconds: 0
+    ssl: false
+    lowercaseOutputName: false
+    lowercaseOutputLabelNames: false
+    rules:
+      - pattern: ".*"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-headless
+  namespace: kafka
+  labels:
+    app: kafka
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: kafka
+  ports:
+    - name: client
+      port: 9092
+      targetPort: 9092
+    - name: controller
+      port: 9093
+      targetPort: 9093
+---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: kafka
   namespace: kafka
   labels:
     app: kafka
 spec:
-  replicas: 1
+  serviceName: kafka-headless
+  replicas: 2
+  podManagementPolicy: Parallel
   selector:
     matchLabels:
       app: kafka
@@ -20,9 +100,58 @@ spec:
       labels:
         app: kafka
     spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: kafka
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: init-logs
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - mkdir -p /var/log/kafka && chmod 777 /var/log/kafka
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/kafka
+        - name: fetch-jmx-exporter
+          image: curlimages/curl:8.5.0
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -euo pipefail
+              curl -fsSL -o /jmx/jmx_prometheus_httpserver.jar \
+                https://repo1.maven.org/maven2/io/prometheus/jmx/jmx_prometheus_httpserver/1.0.1/jmx_prometheus_httpserver-1.0.1.jar
+          volumeMounts:
+            - name: jmx-jar
+              mountPath: /jmx
       containers:
         - name: kafka
           image: apache/kafka:4.3.1
+          command:
+            - sh
+            - -c
+            - |
+              {
+                set -e
+                export KAFKA_NODE_ID=${POD_NAME##*-}
+                export KAFKA_ADVERTISED_LISTENERS="PLAINTEXT://${POD_NAME}.kafka-headless.kafka.svc.cluster.local:9092"
+                if [ "$KAFKA_NODE_ID" = "0" ]; then
+                  export KAFKA_LISTENERS="PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:9094"
+                  export KAFKA_LISTENER_SECURITY_PROTOCOL_MAP="CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT"
+                  export KAFKA_ADVERTISED_LISTENERS="${KAFKA_ADVERTISED_LISTENERS},PLAINTEXT_HOST://localhost:8082"
+                else
+                  export KAFKA_LISTENERS="PLAINTEXT://:9092,CONTROLLER://:9093"
+                  export KAFKA_LISTENER_SECURITY_PROTOCOL_MAP="CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+                fi
+                echo "Node ID: $KAFKA_NODE_ID"
+                echo "Advertised Listeners: $KAFKA_ADVERTISED_LISTENERS"
+                exec /etc/kafka/docker/run
+              } >> /var/log/kafka/startup.log 2>&1
           ports:
             - containerPort: 9092
               name: client
@@ -31,44 +160,56 @@ spec:
             - containerPort: 9094
               name: host
           env:
-            - name: KAFKA_NODE_ID
-              value: "1"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: CLUSTER_ID
+              value: MkU3OEVBNTcwNTJENDM2Qk
             - name: KAFKA_PROCESS_ROLES
               value: broker,controller
-            - name: KAFKA_LISTENERS
-              value: PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:9094
-            - name: KAFKA_ADVERTISED_LISTENERS
-              value: PLAINTEXT://kafka.kafka.svc.cluster.local:9092,PLAINTEXT_HOST://localhost:8082
             - name: KAFKA_CONTROLLER_LISTENER_NAMES
               value: CONTROLLER
-            - name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP
-              value: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
             - name: KAFKA_INTER_BROKER_LISTENER_NAME
               value: PLAINTEXT
             - name: KAFKA_CONTROLLER_QUORUM_VOTERS
-              value: 1@127.0.0.1:9093
+              value: 0@kafka-0.kafka-headless.kafka.svc.cluster.local:9093,1@kafka-1.kafka-headless.kafka.svc.cluster.local:9093
+            - name: KAFKA_DEFAULT_REPLICATION_FACTOR
+              value: "2"
+            - name: KAFKA_MIN_INSYNC_REPLICAS
+              value: "1"
             - name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR
-              value: "1"
+              value: "2"
             - name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR
-              value: "1"
+              value: "2"
             - name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR
               value: "1"
             - name: KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS
               value: "0"
             - name: KAFKA_LOG_DIRS
               value: /var/lib/kafka/data
-            - name: CLUSTER_ID
-              value: MkU3OEVBNTcwNTJENDM2Qk
+            - name: KAFKA_INITIAL_BROKER_REGISTRATION_TIMEOUT_MS
+              value: "180000"
             - name: KAFKA_HEAP_OPTS
               value: "-Xms384m -Xmx768m"
+            - name: KAFKA_JMX_OPTS
+              value: "-Dcom.sun.management.jmxremote=true -Dcom.sun.management.jmxremote.port=9999 -Dcom.sun.management.jmxremote.rmi.port=9999 -Dcom.sun.management.jmxremote.local.only=true -Dcom.sun.management.jmxremote.authenticate=false -Dcom.sun.management.jmxremote.ssl=false -Djava.rmi.server.hostname=127.0.0.1"
+            - name: KAFKA_LOG4J_OPTS
+              value: "-Dlog4j2.configurationFile=/etc/kafka/custom/log4j2.yaml -Dkafka.logs.dir=/var/log/kafka"
           volumeMounts:
             - name: data
               mountPath: /var/lib/kafka/data
+            - name: logs
+              mountPath: /var/log/kafka
+            - name: kafka-log4j
+              mountPath: /etc/kafka/custom/log4j2.yaml
+              subPath: log4j2.yaml
           readinessProbe:
             tcpSocket:
               port: 9092
-            initialDelaySeconds: 30
+            initialDelaySeconds: 45
             periodSeconds: 10
+            failureThreshold: 12
           resources:
             requests:
               memory: "768Mi"
@@ -76,9 +217,94 @@ spec:
             limits:
               memory: "1536Mi"
               cpu: "1000m"
+        - name: jmx-exporter
+          image: eclipse-temurin:17-jre-jammy
+          command:
+            - java
+            - -jar
+            - /jmx/jmx_prometheus_httpserver.jar
+            - "9404"
+            - /etc/jmx-exporter/config.yaml
+          ports:
+            - containerPort: 9404
+              name: metrics
+          volumeMounts:
+            - name: jmx-exporter-config
+              mountPath: /etc/jmx-exporter
+            - name: jmx-jar
+              mountPath: /jmx
+              readOnly: true
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "128Mi"
+              cpu: "100m"
+        - name: log-sync
+          image: minio/mc:RELEASE.2025-04-16T18-13-26Z
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: accesskey
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: secretkey
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -euo pipefail
+              until mc alias set minio http://minio.minio.svc.cluster.local:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"; do
+                echo "waiting for minio"
+                sleep 5
+              done
+              mc mb minio/kafka --ignore-existing
+              while true; do
+                for f in /var/log/kafka/*; do
+                  [ -f "$f" ] || continue
+                  mc cp "$f" "minio/kafka/logs/${POD_NAME}/$(basename "$f")" || true
+                done
+                sleep 15
+              done
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/kafka
+              readOnly: true
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "128Mi"
+              cpu: "100m"
       volumes:
-        - name: data
+        - name: logs
           emptyDir: {}
+        - name: jmx-jar
+          emptyDir: {}
+        - name: jmx-exporter-config
+          configMap:
+            name: kafka-jmx-exporter
+        - name: kafka-log4j
+          configMap:
+            name: kafka-log4j
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi
 ---
 apiVersion: v1
 kind: Service
@@ -97,3 +323,180 @@ spec:
     - name: host
       port: 9094
       targetPort: 9094
+    - name: metrics
+      port: 9404
+      targetPort: 9404
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: kafka
+  namespace: kafka
+  labels:
+    app: kafka
+    release: kube-prometheus
+spec:
+  selector:
+    matchLabels:
+      app: kafka
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka-topic-backup
+  namespace: kafka
+  labels:
+    app: kafka-topic-backup
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: kafka-topic-backup
+  template:
+    metadata:
+      labels:
+        app: kafka-topic-backup
+    spec:
+      initContainers:
+        - name: init-logs
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - mkdir -p /var/log/kafka && chmod 777 /var/log/kafka
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/kafka
+      containers:
+        - name: consumer
+          image: apache/kafka:4.3.1
+          env:
+            - name: BOOTSTRAP
+              value: kafka-0.kafka-headless.kafka.svc.cluster.local:9092,kafka-1.kafka-headless.kafka.svc.cluster.local:9092
+            - name: TOPIC
+              value: test
+            - name: GROUP
+              value: kafka-minio-backup
+          command:
+            - sh
+            - -c
+            - |
+              set -euo pipefail
+              mkdir -p /backup
+              touch "/backup/${TOPIC}.jsonl"
+              exec /opt/kafka/bin/kafka-console-consumer.sh \
+                --bootstrap-server "$BOOTSTRAP" \
+                --topic "$TOPIC" \
+                --group "$GROUP" \
+                --consumer-property auto.offset.reset=earliest \
+                >> "/backup/${TOPIC}.jsonl" 2>> /var/log/kafka/consumer.log
+          volumeMounts:
+            - name: backup
+              mountPath: /backup
+            - name: logs
+              mountPath: /var/log/kafka
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+        - name: backup-sync
+          image: minio/mc:RELEASE.2025-04-16T18-13-26Z
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: accesskey
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: secretkey
+            - name: TOPIC
+              value: test
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -euo pipefail
+              until mc alias set minio http://minio.minio.svc.cluster.local:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"; do
+                echo "waiting for minio"
+                sleep 5
+              done
+              mc mb minio/kafka --ignore-existing
+              while true; do
+                if [ -f "/backup/${TOPIC}.jsonl" ]; then
+                  mc cp "/backup/${TOPIC}.jsonl" "minio/kafka/topics/${TOPIC}/${TOPIC}.jsonl" || true
+                fi
+                sleep 30
+              done
+          volumeMounts:
+            - name: backup
+              mountPath: /backup
+              readOnly: true
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "128Mi"
+              cpu: "100m"
+        - name: log-sync
+          image: minio/mc:RELEASE.2025-04-16T18-13-26Z
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: accesskey
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: secretkey
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -euo pipefail
+              until mc alias set minio http://minio.minio.svc.cluster.local:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"; do
+                echo "waiting for minio"
+                sleep 5
+              done
+              mc mb minio/kafka --ignore-existing
+              while true; do
+                for f in /var/log/kafka/*; do
+                  [ -f "$f" ] || continue
+                  mc cp "$f" "minio/kafka/logs/${POD_NAME}/$(basename "$f")" || true
+                done
+                sleep 15
+              done
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/kafka
+              readOnly: true
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "128Mi"
+              cpu: "100m"
+      volumes:
+        - name: backup
+          emptyDir: {}
+        - name: logs
+          emptyDir: {}
